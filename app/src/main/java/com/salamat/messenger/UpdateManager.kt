@@ -1,11 +1,14 @@
 package com.salamat.messenger
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
-import android.view.View
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -23,19 +26,32 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Forced in-app updater backed by GitHub Releases.
+ * Forced in-app updater backed by GitHub Releases — crash-proof.
  *
  * On launch we query the latest release of [RELEASES_LATEST_URL]. If the remote
  * `tag_name` is numerically newer than the installed `versionName`, we show a
- * non-cancelable dialog, download the APK asset, and open the system installer
- * (no skip, no cancel). If GitHub is unreachable, we log and let the user in.
+ * non-cancelable dialog, download the APK asset, and open the system installer.
+ *
+ * Hard guarantees:
+ *  - the ENTIRE update check is wrapped in try/catch (network, timeout, JSON,
+ *    dialog, FileProvider, permission, install errors all swallowed + logged);
+ *  - network + JSON run OFF the main thread (OkHttp async); UI hops run on main;
+ *  - if the check takes > [UPDATE_CHECK_TIMEOUT_MS] ms, the user proceeds;
+ *  - if ANYTHING fails before an update is confirmed, the user proceeds;
+ *  - missing `REQUEST_INSTALL_PACKAGES` / unknown-sources does NOT crash;
+ *  - no-op if the activity is finishing/destroyed.
  */
 object UpdateManager {
 
     const val RELEASES_LATEST_URL =
         "https://api.github.com/repos/6748asalaheddine/Salamat/releases/latest"
+
+    /** If the update check isn't finished in time, proceed to the app anyway. */
+    const val UPDATE_CHECK_TIMEOUT_MS = 3_000L
 
     private const val APP_NAME = "Salamat"
     private const val USER_AGENT = "Salamat-Android"
@@ -45,131 +61,195 @@ object UpdateManager {
 
     private val main = Handler(Looper.getMainLooper())
     private val http = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .connectTimeout(UPDATE_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .readTimeout(UPDATE_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .callTimeout(UPDATE_CHECK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     /**
-     * Check for an update. [onProceed] is called on the main thread when the app
-     * may continue (no update, check failed, or update was not forced). It is
-     * NOT called when a forced update has been triggered.
+     * Check for an update. [onProceed] runs on the main thread when it's safe to
+     * continue. It is NOT called when a forced update has been triggered.
+     * The entire body is guarded; nothing here may crash the caller.
      */
     fun check(activity: Activity, onProceed: () -> Unit) {
-        if (activity.isFinishing || activity.isDestroyed) return
+        try {
+            if (!canShow(activity)) return
 
-        val checking = showCheckingDialog(activity)
-
-        val request = Request.Builder()
-            .url(RELEASES_LATEST_URL)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", USER_AGENT)
-            .get()
-            .build()
-
-        http.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                // GitHub unreachable: log + proceed, never block forever.
-                android.util.Log.e(TAG, "Update check failed: ${e.message}", e)
-                proceed(activity, checking, onProceed)
+            val checking = try { showCheckingDialog(activity) } catch (t: Throwable) {
+                log("checking dialog failed", t); null
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { result ->
-                    try {
-                        if (!result.isSuccessful) {
-                            android.util.Log.e(TAG, "Update check HTTP ${result.code}")
-                            proceed(activity, checking, onProceed)
-                            return@use
-                        }
-                        val raw = result.body?.string().orEmpty()
-                        val json = JSONObject(raw)
-                        val remoteTag = json.optString("tag_name").ifBlank { json.optString("name") }
-                        val remoteVersion = normalizeVersion(remoteTag)
-                        val apkUrl = findApkAssetUrl(json.optJSONArray("assets"))
-                        val currentVersion = currentVersionName(activity)
+            val checkFinished = AtomicBoolean(false)
+            val callRef = AtomicReference<Call?>(null)
 
-                        if (remoteVersion.isNotBlank() &&
-                            isRemoteNewer(remoteVersion, currentVersion) &&
-                            !apkUrl.isNullOrBlank()
-                        ) {
-                            // Forced update: do not call onProceed.
-                            main.post {
-                                safeDismiss(checking)
-                                if (activity.isFinishing || activity.isDestroyed) return@post
-                                startForcedUpdate(activity, apkUrl!!)
-                            }
-                        } else {
-                            android.util.Log.i(TAG, "No update. current=$currentVersion remote=$remoteVersion")
-                            proceed(activity, checking, onProceed)
-                        }
-                    } catch (error: Exception) {
-                        android.util.Log.e(TAG, "Update parse failed: ${error.message}", error)
-                        proceed(activity, checking, onProceed)
+            // 3-second safety: proceed even if GitHub never answers.
+            val timeout = Runnable {
+                try {
+                    if (checkFinished.compareAndSet(false, true)) {
+                        try { callRef.get()?.cancel() } catch (_: Throwable) { /* ignore */ }
+                        safeDismiss(checking)
+                        proceedSafely(activity, onProceed)
                     }
-                }
+                } catch (t: Throwable) { log("timeout handler failed", t) }
             }
-        })
+
+            try {
+                main.postDelayed(timeout, UPDATE_CHECK_TIMEOUT_MS)
+            } catch (t: Throwable) { log("postDelayed failed", t) }
+
+            fun proceedOnce() {
+                try {
+                    if (!checkFinished.compareAndSet(false, true)) return
+                    try { main.removeCallbacks(timeout) } catch (_: Throwable) { /* ignore */ }
+                    safeDismiss(checking)
+                    proceedSafely(activity, onProceed)
+                } catch (t: Throwable) { log("proceed failed", t) }
+            }
+
+            fun startForced(apkUrl: String) {
+                try {
+                    if (!checkFinished.compareAndSet(false, true)) return
+                    try { main.removeCallbacks(timeout) } catch (_: Throwable) { /* ignore */ }
+                    safeDismiss(checking)
+                    main.post {
+                        try {
+                            if (canShow(activity)) startForcedUpdate(activity, apkUrl)
+                            else proceedSafely(activity, onProceed)
+                        } catch (t: Throwable) { log("startForced failed", t); proceedSafely(activity, onProceed) }
+                    }
+                } catch (t: Throwable) { log("startForced failed", t); proceedSafely(activity, onProceed) }
+            }
+
+            val request = Request.Builder()
+                .url(RELEASES_LATEST_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", USER_AGENT)
+                .get()
+                .build()
+
+            try {
+                val call = http.newCall(request)
+                callRef.set(call)
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        // GitHub unreachable: log + proceed, never crash/block.
+                        log("update check failed: ${e.message}", e)
+                        proceedOnce()
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        try {
+                            response.use { result ->
+                                try {
+                                    if (checkFinished.get()) return@use
+                                    if (!result.isSuccessful) {
+                                        log("update check HTTP ${result.code}")
+                                        proceedOnce()
+                                        return@use
+                                    }
+                                    val raw = result.body?.string().orEmpty()
+                                    val json = JSONObject(raw)
+                                    val remoteTag = json.optString("tag_name").ifBlank { json.optString("name") }
+                                    val remoteVersion = normalizeVersion(remoteTag)
+                                    val apkUrl = findApkAssetUrl(json.optJSONArray("assets"))
+                                    val currentVersion = currentVersionName(activity)
+
+                                    if (remoteVersion.isNotBlank() &&
+                                        isRemoteNewer(remoteVersion, currentVersion) &&
+                                        !apkUrl.isNullOrBlank()
+                                    ) {
+                                        startForced(apkUrl!!)
+                                    } else {
+                                        log("no update. current=$currentVersion remote=$remoteVersion")
+                                        proceedOnce()
+                                    }
+                                } catch (t: Throwable) {
+                                    log("update parse failed: ${t.message}", t)
+                                    proceedOnce()
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            log("onResponse failed: ${t.message}", t)
+                            proceedOnce()
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+                log("enqueue failed: ${t.message}", t)
+                proceedOnce()
+            }
+        } catch (t: Throwable) {
+            // Absolute last resort: never propagate.
+            log("check crashed: ${t.message}", t)
+            try { proceedSafely(activity, onProceed) } catch (_: Throwable) { /* ignore */ }
+        }
     }
 
     /* ------------------------------------------------------------ */
     /* Dialogs                                                      */
     /* ------------------------------------------------------------ */
 
-    private fun showCheckingDialog(activity: Activity): AlertDialog {
-        val progress = ProgressBar(activity).apply {
-            isIndeterminate = true
+    private fun showCheckingDialog(activity: Activity): AlertDialog? {
+        return try {
+            val progress = ProgressBar(activity).apply { isIndeterminate = true }
+            val dialog = MaterialAlertDialogBuilder(activity)
+                .setTitle(APP_NAME)
+                .setMessage(activity.getString(R.string.checking_updates))
+                .setView(progress)
+                .setCancelable(false)
+                .create()
+            dialog.setCanceledOnTouchOutside(false)
+            dialog.show()
+            dialog
+        } catch (t: Throwable) {
+            log("checking dialog failed", t); null
         }
-        val dialog = MaterialAlertDialogBuilder(activity)
-            .setTitle(APP_NAME)
-            .setMessage(activity.getString(R.string.checking_updates))
-            .setView(progress)
-            .setCancelable(false)
-            .create()
-        dialog.setCanceledOnTouchOutside(false)
-        dialog.show()
-        return dialog
     }
 
     private fun startForcedUpdate(activity: Activity, apkUrl: String) {
-        val padding = (24 * activity.resources.displayMetrics.density).toInt()
+        try {
+            val padding = (24 * activity.resources.displayMetrics.density).toInt().coerceAtLeast(24)
+            val container = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(padding, padding, padding, padding)
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = 0
+                isIndeterminate = false
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val progressText = TextView(activity).apply {
+                text = "0%"
+                gravity = Gravity.CENTER
+                setPadding(0, padding / 2, 0, 0)
+            }
+            container.addView(progressBar)
+            container.addView(progressText)
 
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(padding, padding, padding, padding)
-            gravity = Gravity.CENTER_HORIZONTAL
-        }
-        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            isIndeterminate = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val progressText = TextView(activity).apply {
-            text = "0%"
-            gravity = Gravity.CENTER
-            setPadding(0, padding / 2, 0, 0)
-        }
-        container.addView(progressBar)
-        container.addView(progressText)
+            val dialog = MaterialAlertDialogBuilder(activity)
+                .setTitle(APP_NAME)
+                .setMessage(activity.getString(R.string.update_available))
+                .setView(container)
+                .setCancelable(false)          // forced update: no skip/cancel
+                .create()
+            dialog.setCanceledOnTouchOutside(false)
+            dialog.show()
 
-        val dialog = MaterialAlertDialogBuilder(activity)
-            .setTitle(APP_NAME)
-            .setMessage(activity.getString(R.string.update_available))
-            .setView(container)
-            .setCancelable(false)          // forced update: no skip/cancel
-            .create()
-        dialog.setCanceledOnTouchOutside(false)
-        dialog.show()
-
-        downloadApk(activity, apkUrl, progressBar, progressText, dialog)
+            downloadApk(activity, apkUrl, progressBar, progressText, dialog)
+        } catch (t: Throwable) {
+            log("forced update dialog failed", t)
+            // Even if we can't render the update UI, never crash.
+        }
     }
 
     /* ------------------------------------------------------------ */
-    /* Download                                                     */
+    /* Download (background, async, guarded)                        */
     /* ------------------------------------------------------------ */
 
     private fun downloadApk(
@@ -179,10 +259,10 @@ object UpdateManager {
         progressText: TextView,
         dialog: AlertDialog
     ) {
-        val target = File(activity.cacheDir, APK_FILE_NAME)
-        try {
-            if (target.exists()) target.delete()
-        } catch (_: Exception) { /* ignore */ }
+        val target = try { File(activity.cacheDir, APK_FILE_NAME) } catch (t: Throwable) {
+            log("cacheDir failed", t); return
+        }
+        try { if (target.exists()) target.delete() } catch (_: Throwable) { /* ignore */ }
 
         val request = Request.Builder()
             .url(url)
@@ -191,159 +271,219 @@ object UpdateManager {
             .get()
             .build()
 
-        http.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                android.util.Log.e(TAG, "APK download failed: ${e.message}", e)
-                // Download failed. We are inside a forced update; keep dialog open
-                // (cannot proceed to a stale app) but there's nothing to cancel.
-                main.post { progressText.text = activity.getString(R.string.update_failed) }
-            }
+        try {
+            http.newBuilder()
+                .callTimeout(120, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .build()
+                .newCall(request)
+                .enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        log("apk download failed: ${e.message}", e)
+                        post { progressText.text = activity.getString(R.string.update_failed) }
+                    }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { result ->
-                    if (!result.isSuccessful) {
-                        android.util.Log.e(TAG, "APK download HTTP ${result.code}")
-                        main.post { progressText.text = activity.getString(R.string.update_failed) }
-                        return@use
-                    }
-                    try {
-                        val body = result.body ?: run {
-                            main.post { progressText.text = activity.getString(R.string.update_failed) }
-                            return@use
-                        }
-                        val total = body.contentLength()
-                        body.byteStream().use { input ->
-                            FileOutputStream(target).use { output ->
-                                val buffer = ByteArray(16 * 1024)
-                                var read: Int
-                                var downloaded = 0L
-                                while (input.read(buffer).also { read = it } != -1) {
-                                    output.write(buffer, 0, read)
-                                    downloaded += read
-                                    val pct = if (total > 0) {
-                                        ((downloaded * 100) / total).toInt().coerceIn(0, 100)
-                                    } else 0
-                                    main.post {
-                                        progressBar.progress = pct
-                                        progressText.text = "$pct%"
+                    override fun onResponse(call: Call, response: Response) {
+                        try {
+                            response.use { result ->
+                                try {
+                                    if (!result.isSuccessful) {
+                                        log("apk download HTTP ${result.code}")
+                                        post { progressText.text = activity.getString(R.string.update_failed) }
+                                        return@use
                                     }
+                                    val body = result.body ?: run {
+                                        post { progressText.text = activity.getString(R.string.update_failed) }
+                                        return@use
+                                    }
+                                    val total = body.contentLength()
+                                    body.byteStream().use { input ->
+                                        FileOutputStream(target).use { output ->
+                                            val buffer = ByteArray(16 * 1024)
+                                            var read: Int
+                                            var downloaded = 0L
+                                            while (input.read(buffer).also { read = it } != -1) {
+                                                output.write(buffer, 0, read)
+                                                downloaded += read
+                                                val pct = if (total > 0) {
+                                                    ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                                                } else 0
+                                                post {
+                                                    progressBar.progress = pct
+                                                    progressText.text = "$pct%"
+                                                }
+                                            }
+                                            output.flush()
+                                        }
+                                    }
+                                    post {
+                                        progressBar.progress = 100
+                                        progressText.text = "100%"
+                                        safeDismiss(dialog)
+                                        openInstaller(activity, target)
+                                    }
+                                } catch (t: Throwable) {
+                                    log("apk save failed: ${t.message}", t)
+                                    post { progressText.text = activity.getString(R.string.update_failed) }
                                 }
-                                output.flush()
                             }
+                        } catch (t: Throwable) {
+                            log("onResponse(apk) failed: ${t.message}", t)
+                            post { progressText.text = activity.getString(R.string.update_failed) }
                         }
-                        main.post {
-                            progressBar.progress = 100
-                            progressText.text = "100%"
-                            safeDismiss(dialog)
-                            openInstaller(activity, target)
-                        }
-                    } catch (error: Exception) {
-                        android.util.Log.e(TAG, "APK save failed: ${error.message}", error)
-                        main.post { progressText.text = activity.getString(R.string.update_failed) }
                     }
-                }
-            }
-        })
+                })
+        } catch (t: Throwable) {
+            log("apk enqueue failed: ${t.message}", t)
+        }
     }
 
     /* ------------------------------------------------------------ */
-    /* Install                                                      */
+    /* Install (never crash on missing permission)                  */
     /* ------------------------------------------------------------ */
 
     private fun openInstaller(activity: Activity, apkFile: File) {
         try {
+            if (!apkFile.exists() || apkFile.length() <= 0L) {
+                log("apk file missing/empty"); return
+            }
+
+            // REQUEST_INSTALL_PACKAGES is a manifest permission; on Android 8+
+            // the user must also allow "install unknown apps" for this app.
+            // Never crash if it's not granted yet — open the system screen instead.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val canInstall = try {
+                    activity.packageManager.canRequestPackageInstalls()
+                } catch (t: Throwable) { log("canRequestPackageInstalls failed", t); true }
+
+                if (!canInstall) {
+                    log("install permission not granted; opening unknown-apps settings")
+                    try {
+                        val settings = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${activity.packageName}")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        activity.startActivity(settings)
+                    } catch (t: Throwable) { log("cannot open unknown-apps settings", t) }
+                    return
+                }
+            }
+
             val authority = activity.packageName + FILE_PROVIDER_SUFFIX
-            val uri = FileProvider.getUriForFile(activity, authority, apkFile)
+            val uri = try {
+                FileProvider.getUriForFile(activity, authority, apkFile)
+            } catch (t: Throwable) { log("FileProvider failed", t); return }
+
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            activity.startActivity(intent)
-            // After installation the app is replaced and restarted; close now.
-            activity.finishAffinity()
-        } catch (error: Exception) {
-            android.util.Log.e(TAG, "Cannot open installer: ${error.message}", error)
+
+            try {
+                activity.startActivity(intent)
+            } catch (t: ActivityNotFoundException) {
+                log("no installer activity", t); return
+            } catch (t: SecurityException) {
+                log("installer security exception (permission not granted)", t); return
+            } catch (t: Throwable) {
+                log("startActivity(installer) failed", t); return
+            }
+
+            // After installation the app is replaced & restarted; close now.
+            try { activity.finishAffinity() } catch (_: Throwable) { /* ignore */ }
+        } catch (t: Throwable) {
+            log("openInstaller failed: ${t.message}", t)
         }
     }
 
     /* ------------------------------------------------------------ */
-    /* Helpers                                                      */
+    /* Proceed + helpers (all guarded)                              */
     /* ------------------------------------------------------------ */
 
-    private fun proceed(activity: Activity, checking: AlertDialog, onProceed: () -> Unit) {
-        main.post {
-            safeDismiss(checking)
-            if (activity.isFinishing || activity.isDestroyed) return@post
-            onProceed()
-        }
-    }
-
-    private fun safeDismiss(dialog: AlertDialog) {
+    private fun proceedSafely(activity: Activity, onProceed: () -> Unit) {
         try {
-            if (dialog.isShowing) dialog.dismiss()
-        } catch (_: Exception) { /* ignore */ }
+            main.post {
+                try {
+                    if (canShow(activity)) onProceed()
+                } catch (t: Throwable) { log("onProceed failed", t) }
+            }
+        } catch (t: Throwable) { log("post(onProceed) failed", t) }
     }
+
+    private fun post(block: () -> Unit) {
+        try { main.post { try { block() } catch (t: Throwable) { log("ui post failed", t) } } }
+        catch (t: Throwable) { log("post failed", t) }
+    }
+
+    private fun safeDismiss(dialog: AlertDialog?) {
+        try { if (dialog?.isShowing == true) dialog.dismiss() } catch (_: Throwable) { /* ignore */ }
+    }
+
+    private fun canShow(activity: Activity): Boolean =
+        !activity.isFinishing && !activity.isDestroyed
 
     private fun currentVersionName(activity: Activity): String {
         return try {
             BuildConfig.VERSION_NAME.ifBlank {
                 activity.packageManager.getPackageInfo(activity.packageName, 0).versionName.orEmpty()
             }
-        } catch (_: Exception) {
-            BuildConfig.VERSION_NAME
-        }
+        } catch (t: Throwable) { log("versionName failed", t); BuildConfig.VERSION_NAME }
     }
 
     private fun findApkAssetUrl(assets: JSONArray?): String? {
-        if (assets == null) return null
-        // prefer a plain *.apk asset
-        for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            val name = asset.optString("name")
-            val url = asset.optString("browser_download_url")
-            if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) return url
-        }
-        return null
+        return try {
+            if (assets == null) return null
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name")
+                val url = asset.optString("browser_download_url")
+                if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) return url
+            }
+            null
+        } catch (t: Throwable) { log("asset scan failed", t); null }
     }
 
-    /** Strip a leading `v`/`V` and anything after a `-` (pre-release/build). */
+    /** Strip leading v/V and anything after - or +. */
     fun normalizeVersion(raw: String): String {
-        var v = raw.trim()
-        if (v.startsWith("v", ignoreCase = true)) v = v.substring(1).trim()
-        val dash = v.indexOf('-')
-        if (dash >= 0) v = v.substring(0, dash)
-        val plus = v.indexOf('+')
-        if (plus >= 0) v = v.substring(0, plus)
-        return v.trim()
+        return try {
+            var v = raw.trim()
+            if (v.startsWith("v", ignoreCase = true)) v = v.substring(1).trim()
+            val dash = v.indexOf('-'); if (dash >= 0) v = v.substring(0, dash)
+            val plus = v.indexOf('+'); if (plus >= 0) v = v.substring(0, plus)
+            v.trim()
+        } catch (_: Throwable) { "" }
     }
 
-    /**
-     * Numeric semver-style compare. `1.0.1` < `1.0.2`, `1.0` < `1.0.1`.
-     * Returns true if [remote] is strictly newer than [current].
-     */
+    /** Numeric semver-style compare; remote strictly newer => true. Never throws. */
     fun isRemoteNewer(remote: String, current: String): Boolean {
-        return compareVersions(normalizeVersion(remote), normalizeVersion(current)) > 0
+        return try { compareVersions(normalizeVersion(remote), normalizeVersion(current)) > 0 }
+        catch (_: Throwable) { false }
     }
 
-    /** Compare dotted numeric versions; missing parts count as 0. Returns -1/0/1. */
+    /** Compare dotted numeric versions; missing parts = 0. Returns -1/0/1. */
     fun compareVersions(a: String, b: String): Int {
-        val pa = numericParts(a)
-        val pb = numericParts(b)
-        val len = maxOf(pa.size, pb.size)
-        for (i in 0 until len) {
-            val x = pa.getOrElse(i) { 0 }
-            val y = pb.getOrElse(i) { 0 }
-            if (x != y) return if (x > y) 1 else -1
-        }
-        return 0
+        return try {
+            val pa = numericParts(a); val pb = numericParts(b)
+            val len = maxOf(pa.size, pb.size)
+            for (i in 0 until len) {
+                val x = pa.getOrElse(i) { 0 }; val y = pb.getOrElse(i) { 0 }
+                if (x != y) return if (x > y) 1 else -1
+            }
+            0
+        } catch (_: Throwable) { 0 }
     }
 
     private fun numericParts(version: String): List<Int> {
-        if (version.isBlank()) return listOf(0)
-        return version.split('.').map { part ->
-            val digits = part.takeWhile { it.isDigit() }
-            digits.toIntOrNull() ?: 0
-        }
+        return try {
+            if (version.isBlank()) return listOf(0)
+            version.split('.').map { part -> part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+        } catch (_: Throwable) { listOf(0) }
+    }
+
+    private fun log(message: String, t: Throwable? = null) {
+        try {
+            if (t != null) android.util.Log.e(TAG, message, t) else android.util.Log.w(TAG, message)
+        } catch (_: Throwable) { /* ignore */ }
     }
 }

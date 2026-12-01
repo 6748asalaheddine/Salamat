@@ -12,16 +12,18 @@ android {
         applicationId = "com.salamat.messenger"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        sversionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val releaseKeystore = rootProject.file(System.getenv("KEYSTORE_FILE") ?: "app/release.keystore")
+
     signingConfigs {
         create("release") {
             // CI provides these as secrets; locally point KEYSTORE_FILE at a .jks/.keystore.
-            storeFile = rootProject.file(System.getenv("KEYSTORE_FILE") ?: "app/release.keystore")
+            storeFile = releaseKeystore
             storePassword = System.getenv("KEYSTORE_PASSWORD")
             keyAlias = System.getenv("KEY_ALIAS")
             keyPassword = System.getenv("KEY_PASSWORD")
@@ -30,7 +32,11 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // Signed when a keystore is available; otherwise assembleRelease produces an unsigned APK
+            // so `assembleRelease` never fails just because secrets aren't present locally.
+            if (releaseKeystore.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
