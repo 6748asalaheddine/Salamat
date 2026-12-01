@@ -1,5 +1,6 @@
 name: Build Release
 
+
 # Builds a SIGNED release APK on every version tag (v*) and uploads it to the
 # matching GitHub Release. The in-app updater downloads this *.apk asset from
 # https://api.github.com/repos/6748asalaheddine/Salamat/releases/latest
