@@ -348,6 +348,14 @@ object UpdateManager {
                 log("apk file missing/empty"); return
             }
 
+            // VERIFY before installing: the downloaded APK must be our package AND
+            // have a numeric versionName strictly greater than the installed one
+            // (and a higher versionCode so Android allows the upgrade).
+            if (!verifyApkNewer(activity, apkFile)) {
+                log("downloaded APK is not newer / wrong package; not installing")
+                return
+            }
+
             // REQUEST_INSTALL_PACKAGES is a manifest permission; on Android 8+
             // the user must also allow "install unknown apps" for this app.
             // Never crash if it's not granted yet — open the system screen instead.
@@ -423,6 +431,42 @@ object UpdateManager {
     private fun canShow(activity: Activity): Boolean =
         !activity.isFinishing && !activity.isDestroyed
 
+    /** Verify downloaded APK package + versionName > current, versionCode > current. Never throws. */
+    private fun verifyApkNewer(activity: Activity, apkFile: File): Boolean {
+        return try {
+            val pm = activity.packageManager
+            @Suppress("DEPRECATION")
+            val archive = pm.getPackageArchiveInfo(apkFile.absolutePath, 0) ?: run {
+                log("getPackageArchiveInfo returned null"); return false
+            }
+            // must be the same app
+            if (archive.packageName != activity.packageName) {
+                log("wrong package in APK: ${archive.packageName} != ${activity.packageName}"); return false
+            }
+            val apkVersionName = archive.versionName.orEmpty()
+            val currentVersionName = currentVersionName(activity)
+            // requirement: numeric versionName strictly greater
+            if (!isRemoteNewer(apkVersionName, currentVersionName)) {
+                log("apk versionName '$apkVersionName' not > current '$currentVersionName'"); return false
+            }
+            // Android requires versionCode to increase for an upgrade
+            val apkCode = versionCodeOf(archive)
+            val currentCode = try { versionCodeOf(pm.getPackageInfo(activity.packageName, 0)) } catch (_: Throwable) { 0L }
+            if (apkCode <= currentCode) {
+                log("apk versionCode $apkCode not > current $currentCode"); return false
+            }
+            log("verified newer apk name=$apkVersionName code=$apkCode")
+            true
+        } catch (t: Throwable) { log("verifyApkNewer failed", t); false }
+    }
+
+    private fun versionCodeOf(info: android.content.pm.PackageInfo): Long {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+            else @Suppress("DEPRECATION") info.versionCode.toLong()
+        } catch (_: Throwable) { 0L }
+    }
+
     private fun currentVersionName(activity: Activity): String {
         return try {
             BuildConfig.VERSION_NAME.ifBlank {
@@ -434,13 +478,18 @@ object UpdateManager {
     private fun findApkAssetUrl(assets: JSONArray?): String? {
         return try {
             if (assets == null) return null
+            var firstApk: String? = null
             for (i in 0 until assets.length()) {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name")
                 val url = asset.optString("browser_download_url")
-                if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) return url
+                if (name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()) {
+                    // Prefer the explicitly-named release APK, fall back to any *.apk.
+                    if (name.equals("app-release.apk", ignoreCase = true)) return url
+                    if (firstApk == null) firstApk = url
+                }
             }
-            null
+            firstApk
         } catch (t: Throwable) { log("asset scan failed", t); null }
     }
 
